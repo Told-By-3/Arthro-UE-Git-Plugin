@@ -186,6 +186,13 @@ public:
 	/** Helper function used to update changelists state cache */
 	TSharedRef<FGitSourceControlChangelistState, ESPMode::ThreadSafe> GetStateInternal(const FGitSourceControlChangelist& InChangelist);
 #endif
+
+	/** Notify listeners of a state change made outside a command's UpdateStates(). Game thread only. */
+	void BroadcastStateChanged()
+	{
+		check(IsInGameThread());
+		OnSourceControlStateChanged.Broadcast();
+	}
 	
 	/**
 	 * Register a worker with the provider.

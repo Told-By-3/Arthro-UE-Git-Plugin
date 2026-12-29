@@ -1732,11 +1732,6 @@ bool UpdateChangelistStateByCommand()
 	{
 		return false;
 	}
-	TSharedRef<FGitSourceControlChangelistState, ESPMode::ThreadSafe> StagedChangelist = Provider.GetStateInternal(FGitSourceControlChangelist::StagedChangelist);
-	TSharedRef<FGitSourceControlChangelistState, ESPMode::ThreadSafe> WorkingChangelist = Provider.GetStateInternal(FGitSourceControlChangelist::WorkingChangelist);
-	StagedChangelist->Files.RemoveAll([](const FSourceControlStateRef& InState){ return true; });
-	WorkingChangelist->Files.RemoveAll([](const FSourceControlStateRef& InState){ return true; });
-
 	TArray<FString> Files;
 	Files.Add(TEXT("Content/"));
 	TArray<FString> Parameters;
@@ -1744,26 +1739,68 @@ bool UpdateChangelistStateByCommand()
 	TArray<FString> Results;
 	TArray<FString> ErrorMsg;
 	const bool bResult = RunCommand(TEXT("--no-optional-locks status"), Provider.GetGitBinaryPath(), Provider.GetPathToRepositoryRoot(), Parameters, Files, Results, ErrorMsg);
-	for (const auto& Result : Results)
+
+	// Only parse here: this usually runs on a worker thread, while the game thread reads the
+	// changelist file arrays and the state cache (e.g. the Changelists window refreshing).
+	// Touching either from here corrupted them and crashed with a null state in FFileTreeItem.
+	TArray<FString> StagedFiles;
+	TArray<FString> WorkingFiles;
+	for (const FString& Result : Results)
 	{
-		FString File = GetFullPathFromGitStatus(Result, Provider.GetPathToRepositoryRoot());
-		TSharedRef<FGitSourceControlState, ESPMode::ThreadSafe> State = Provider.GetStateInternal(File);
-		// Staged check
-		if (!TChar<TCHAR>::IsWhitespace(Result[0]))
+		if (Result.Len() < 4)
 		{
-			WorkingChangelist->Files.Remove(State);
-			UpdateFileStagingOnSavedInternal(Result);
-			State->Changelist = FGitSourceControlChangelist::StagedChangelist;
-			StagedChangelist->Files.AddUnique(State);
 			continue;
 		}
-		// Working check
-		if (!TChar<TCHAR>::IsWhitespace(Result[1]))
+		FString File = GetFullPathFromGitStatus(Result, Provider.GetPathToRepositoryRoot());
+		if (!TChar<TCHAR>::IsWhitespace(Result[0]))
 		{
-			StagedChangelist->Files.Remove(State);
+			StagedFiles.Add(MoveTemp(File));
+		}
+		else if (!TChar<TCHAR>::IsWhitespace(Result[1]))
+		{
+			WorkingFiles.Add(MoveTemp(File));
+		}
+	}
+
+	auto ApplyChangelists = [StagedFiles = MoveTemp(StagedFiles), WorkingFiles = MoveTemp(WorkingFiles)](FGitSourceControlProvider& InProvider)
+	{
+		TSharedRef<FGitSourceControlChangelistState, ESPMode::ThreadSafe> StagedChangelist = InProvider.GetStateInternal(FGitSourceControlChangelist::StagedChangelist);
+		TSharedRef<FGitSourceControlChangelistState, ESPMode::ThreadSafe> WorkingChangelist = InProvider.GetStateInternal(FGitSourceControlChangelist::WorkingChangelist);
+		StagedChangelist->Files.Reset(StagedFiles.Num());
+		WorkingChangelist->Files.Reset(WorkingFiles.Num());
+		for (const FString& File : StagedFiles)
+		{
+			TSharedRef<FGitSourceControlState, ESPMode::ThreadSafe> State = InProvider.GetStateInternal(File);
+			State->Changelist = FGitSourceControlChangelist::StagedChangelist;
+			StagedChangelist->Files.AddUnique(State);
+		}
+		for (const FString& File : WorkingFiles)
+		{
+			TSharedRef<FGitSourceControlState, ESPMode::ThreadSafe> State = InProvider.GetStateInternal(File);
 			State->Changelist = FGitSourceControlChangelist::WorkingChangelist;
 			WorkingChangelist->Files.AddUnique(State);
 		}
+	};
+
+	if (IsInGameThread())
+	{
+		// The command's completion in Tick() broadcasts the state change for us.
+		ApplyChangelists(Provider);
+	}
+	else
+	{
+		// This may land after Tick() has already broadcast for the command, so broadcast again.
+		AsyncTask(ENamedThreads::GameThread, [ApplyChangelists = MoveTemp(ApplyChangelists)]()
+		{
+			FGitSourceControlModule* GitModule = FModuleManager::GetModulePtr<FGitSourceControlModule>("GitSourceControl");
+			if (GitModule == nullptr || !GitModule->GetProvider().IsGitAvailable())
+			{
+				return;
+			}
+			FGitSourceControlProvider& GameThreadProvider = GitModule->GetProvider();
+			ApplyChangelists(GameThreadProvider);
+			GameThreadProvider.BroadcastStateChanged();
+		});
 	}
 	return true;
 }
