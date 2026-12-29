@@ -453,12 +453,15 @@ bool FGitDeleteWorker::Execute(FGitSourceControlCommand& InCommand)
 	}
 	else
 	{
+		// Separate array: RunUpdateStatus() would overwrite the error that explains why the deletion failed
+		TArray<FString> StatusErrors;
 		TMap<FString, FGitSourceControlState> UpdatedStates;
-		bool bSuccess = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, InCommand.Files, InCommand.ResultInfo.ErrorMessages, UpdatedStates);
+		bool bSuccess = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, InCommand.Files, StatusErrors, UpdatedStates);
 		if (bSuccess)
 		{
 			GitSourceControlUtils::CollectNewStates(UpdatedStates, States);
 		}
+		InCommand.ResultInfo.ErrorMessages.Append(StatusErrors);
 		GitSourceControlUtils::RemoveRedundantErrors(InCommand, TEXT("' is outside repository"));
 	}
 
@@ -519,8 +522,18 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 {
 	// A path checkout fires git-lfs's post-checkout hook with flag 0, which can't tell which files were touched and so
 	// re-applies write flags across the whole repo: every lockable file not locked by us goes read-only, including
-	// unrelated newly "Added" assets, which then fail to save. Skip hooks; unlocking below restores read-only on reverted files.
-	static const FString CheckoutWithoutHooks = TEXT("-c core.hooksPath=/dev/null checkout");
+	// unrelated newly "Added" assets, which then fail to save. Disable that; unlocking below restores read-only on reverted files.
+	// (Don't use core.hooksPath=/dev/null for this: on Windows, git-lfs then installs its hooks in a "dev/null" folder in the repo.)
+	// Restore from HEAD, not from the index, which may hold an older staged edit: git-lfs would then refuse to unlock the file.
+	static const FString CheckoutFromHead = TEXT("-c lfs.setlockablereadonly=false checkout HEAD --");
+
+	// RunCommand() overwrites its error array, so collect the errors of each step to not lose the one that made us fail
+	TArray<FString> AllErrors;
+	auto KeepErrors = [&InCommand, &AllErrors]()
+	{
+		AllErrors.Append(InCommand.ResultInfo.ErrorMessages);
+		InCommand.ResultInfo.ErrorMessages.Reset();
+	};
 
 	InCommand.bCommandSuccessful = true;
 
@@ -536,11 +549,13 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 		TArray<FString> Parms;
 		Parms.Add(TEXT("--hard"));
 		InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("reset"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, Parms, FGitSourceControlModule::GetEmptyStringArray(), InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+		KeepErrors();
 
 		Parms.Reset(2);
 		Parms.Add(TEXT("-f")); // force
 		Parms.Add(TEXT("-d")); // remove directories
 		InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("clean"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, Parms, FGitSourceControlModule::GetEmptyStringArray(), InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+		KeepErrors();
 	}
 	else
 	{
@@ -548,12 +563,13 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 		{
 			// "Added" files that have been deleted needs to be removed from revision control
 			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("rm"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), MissingFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+			KeepErrors();
 		}
 		if (AllExistingFiles.Num() > 0)
 		{
-			// reset and revert any changes already added to the index
+			// unstage any changes already added to the index ("Added" files become "untracked" again, and stay on disk)
 			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("reset"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), AllExistingFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
-			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(CheckoutWithoutHooks, InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), AllExistingFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+			KeepErrors();
 		}
 		if (OtherThanAddedExistingFiles.Num() > 0)
 		{
@@ -563,7 +579,7 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 			int32 Attempts = 10;
 			while( Attempts-- > 0 )
 			{
-				CheckoutSuccess = GitSourceControlUtils::RunCommand(CheckoutWithoutHooks, InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), OtherThanAddedExistingFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+				CheckoutSuccess = GitSourceControlUtils::RunCommand(CheckoutFromHead, InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), OtherThanAddedExistingFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 				if (CheckoutSuccess)
 				{
 					break;
@@ -572,6 +588,8 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 				FPlatformProcess::Sleep(0.1f);
 			}
 			
+			// each attempt overwrote the errors of the previous one, so this only keeps those of the last attempt
+			KeepErrors();
 			InCommand.bCommandSuccessful &= CheckoutSuccess;
 		}
 	}
@@ -594,6 +612,7 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 					FGitLockedFilesCache::RemoveLockedFile(File);
 				}
 			}
+			KeepErrors();
 		}
 	}
 
@@ -614,6 +633,8 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 	{
 		GitSourceControlUtils::CollectNewStates(UpdatedStates, States);
 	}
+	KeepErrors();
+	InCommand.ResultInfo.ErrorMessages = MoveTemp(AllErrors);
 	GitSourceControlUtils::RemoveRedundantErrors(InCommand, TEXT("' is outside repository"));
 
 	return InCommand.bCommandSuccessful;

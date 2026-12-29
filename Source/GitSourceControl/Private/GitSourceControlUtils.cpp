@@ -1070,6 +1070,12 @@ public:
 		{
 			TreeState = ETreeState::Staged;
 		}
+		else
+		{
+			// Both columns are set (e.g. "MM", "AM"): staged, then changed again in the working copy.
+			// Happens when an edited asset is renamed: FCopy stages it, then the redirector is saved over it.
+			TreeState = ETreeState::Working;
+		}
 
 		if (IndexState == '?' || WCopyState == '?')
 		{
@@ -1112,8 +1118,8 @@ public:
 		}
 	}
 
-	EFileState::Type FileState;
-	ETreeState::Type TreeState;
+	EFileState::Type FileState = EFileState::Unknown;
+	ETreeState::Type TreeState = ETreeState::Unset;
 };
 
 /**
